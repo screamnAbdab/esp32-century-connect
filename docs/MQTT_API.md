@@ -51,6 +51,8 @@ The persistent, offline-resilient heart of the controller. A schedule is a list 
 > [!NOTE]
 > **No schedule ever set = stopped.** That's the safe default on a brand new device, and it's also what an update to `schedule/set` reverts to if the JSON fails validation.
 
+The actual schedule currently running on the pump is checked into [`docs/schedule.json`](schedule.json) — useful as a real-world example, and as a restore point if the device's NVS ever gets cleared.
+
 ### Examples
 
 A simple day/night schedule:
