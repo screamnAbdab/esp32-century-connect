@@ -68,9 +68,14 @@ Source: `aqualinkd` project (github.com/sfeakes/aqualinkd), `source/epump.h` con
 | 0x41 | Master→Pump | Ping/keepalive | no data → pump replies with ACK (CMD 0x01, echoing 0x41) |
 | 0x42 | Master→Pump | Stop | no data → ACK |
 | 0x43 | Master→Pump | Status | reply CMD 0x1F, data[0]=echo of 0x43, data[1]=mode byte (0x0B = running — same code as `vgmotor`'s `MODE_RUN_VECTOR`) |
-| 0x44 | Master→Pump | Get/Set RPM | reply CMD 0x1F, data = [orig_cmd, reserved, lo_byte, hi_byte, ...]; RPM = `(hi_byte*256 + lo_byte) / 4` (verified: bytes `0x60,0x27` → `(0x27*256+0x60)/4 = 2520 RPM`, matches logged "SET TO 2520 RPM") |
-| 0x45 | Master→Pump | Get/Set Watts | reply CMD 0x1F, data = [orig_cmd, reserved, hi_byte, lo_byte, ...]; Watts = `hi_byte*256 + lo_byte` (verified: bytes `0x05,0x1D` → `5*256+29 = 1309W`, matches logged value) |
+| 0x44 | Master→Pump | **Set RPM** (not a passive get — see note below) | data = [reserved=0x00, lo_byte, hi_byte] where `raw = RPM*4, lo=raw&0xFF, hi=(raw>>8)&0xFF`; reply CMD 0x1F, data = [orig_cmd, reserved, lo_byte, hi_byte, ...]; confirmed RPM = `(hi_byte*256 + lo_byte) / 4` (verified: bytes `0x60,0x27` → `(0x27*256+0x60)/4 = 2520 RPM`, matches logged "SET TO 2520 RPM") |
+| 0x45 | Master→Pump | Get Watts (read-only) | data = fixed `[0x00, 0x05]` (a query parameter, not a settable value — see note below); reply CMD 0x1F, data = [orig_cmd, reserved, hi_byte, lo_byte, ...]; Watts = `hi_byte*256 + lo_byte` (verified: bytes `0x05,0x1D` → `5*256+29 = 1309W`, matches logged value) |
 | 0x46 | Master→Pump | Read ID | reply CMD 0x20, data contains ASCII version string, e.g. `"0020"` |
+
+**0x44 vs 0x45 asymmetry (found 2026-08-20, via `devices_jandy.c` + the full `epump.h` capture log, not just the single example frames)**: these are NOT symmetric "get/set" pairs as originally assumed.
+- **0x44 (RPM) is fundamentally a set command.** `devices_jandy.c`'s `processPacketToJandyPump()` logs every real panel 0x44 message as `"ControlPanel request Pump ID 0x.. set RPM to %d"` — there is no distinct read-only variant anywhere in the reference source. The real panel continuously resends the *same* target RPM every ~5-11s as an apparent heartbeat/keep-setpoint-alive pattern, not a one-time "set and forget." Sending 0x44 with a blank/zero payload to "just check" RPM would very plausibly be interpreted as **commanding 0 RPM (stop)** — never do this. **Firmware policy**: only send 0x44 when the user has explicitly requested a specific target speed; treat "stop" as the dedicated 0x42 command, not RPM=0 via 0x44 (that path is unverified).
+- **0x45 (Watts) is genuinely read-only in practice.** The real panel sends the identical request data (`00 05`) every single poll while only the reply's watts value changes — consistent with watts being a measured, not commandable, quantity (you can't sensibly "set" a motor's power draw). Safe to poll freely with the fixed `[0x00, 0x05]` payload.
+- **Open question, untested**: whether the motor's "Communication lost" fault (error #6 in the manual's fault table) is triggered by RPM-setpoint silence specifically, or satisfied by any periodic traffic (e.g. status polling alone). Current firmware assumes the conservative case (continuous RPM resend required, matching the real panel) rather than testing the weaker hypothesis first.
 
 Example verified frames (hex, `\|`-delimited as logged):
 ```
@@ -119,9 +124,67 @@ Debug topics (bring-up only, not the eventual pump-state/control topics): `centu
 3. ~~Decide on firmware framework~~ — done, see decision above.
 4. ~~Scaffold the ESP32 project~~ — done: `platformio.ini` (board `m5stack-atoms3`), `src/main.cpp`, WiFi+MQTT wired in from the start.
 
-## Open items / next steps (as of 2026-08-20, post-protocol-verification)
+## Status/watts/RPM telemetry and persistent schedule engine (2026-08-20)
 
-1. Extend `src/main.cpp` beyond the ping-only bring-up sketch: implement the other Jandy commands (0x43 status, 0x44 get/set RPM, 0x45 get/set watts, 0x46 read ID) with real parsing of the response payloads (not just raw hex passthrough) into RPM/watts/running values.
-2. Design the actual HA-facing MQTT topic structure and discovery config — distinct from the bring-up-only `century-connect/debug/tx`+`rx` topics. Needs: state topics (RPM, watts, running/stopped), a command topic for setting RPM/stop, and HA MQTT discovery messages so the pump shows up as a proper entity rather than requiring manual YAML.
-3. Decide the polling/control loop shape: how often to poll status/RPM/watts from the motor, and how command messages from HA get turned into 0x44/0x42 frames sent to the motor.
-4. Longer-term: revisit the ESPHome external component port (deferred per the framework decision above) once the MQTT control/state firmware is solid.
+`src/main.cpp` now goes well beyond the ping-only bring-up sketch. It polls status (0x43) and watts (0x45) every `POLL_INTERVAL_MS` (3s), and — new — is the actual control authority for the pump via a **persistent, offline-resilient 24-hour schedule**, not just a manual RPM command. Design driven directly by the user's requirement: the pump must keep running its schedule even if it loses WiFi/HA connectivity.
+
+**Schedule**: JSON array of `{"time":"HH:MM","rpm":N}` breakpoints — "from this time until the next entry, run at this RPM." Stored in NVS flash (`Preferences` library, namespace `"century"`, key `"schedule"`) on receipt, so it survives reboot/power loss and is reloaded automatically on every boot *before* WiFi/MQTT even connects. Set via `century-connect/pump/schedule/set` (publish the JSON array); current active schedule is echoed back retained on `century-connect/pump/schedule`. Max 16 entries (`MAX_SCHEDULE_ENTRIES`). Empty/no schedule ever set = stopped (RPM 0), a safe default.
+
+**Override**: ephemeral (NOT persisted — a reboot clears it), for temporarily forcing a specific RPM for a duration. `century-connect/pump/override/set`, JSON `{"rpm":N,"duration_s":N}`; `duration_s <= 0` cancels immediately. While active, overrides the schedule; the instant its timer expires, the very next poll cycle just falls through to a normal schedule lookup for the *current* real time (not wherever the schedule was when the override started) — no special "resume" logic needed, that's just the default control flow. State reported on `century-connect/pump/override` every poll cycle.
+
+**Time source**: NTP via WiFi (`configTzTime`, timezone `America/New_York` → POSIX string `EST5EDT,M3.2.0/2,M11.1.0/2`, handles DST automatically). The AtomS3 has no battery-backed RTC, so on a fresh boot before NTP has synced, the system clock reads Unix epoch 0 (Jan 1 1970) — an easy, reliable "not synced yet" signal (sanity-checked in code as `tm_year + 1900 < 2024`, rather than trusting `getLocalTime()`'s own return value). **Explicit user decision**: rather than sit idle indefinitely until NTP succeeds, the firmware falls back to a synthetic clock (elapsed time since boot, wrapped at 24h, i.e. "assume boot = 12:00 AM") so the schedule starts running immediately, even if temporarily misaligned with the real time of day — self-corrects the moment NTP actually syncs. This only matters after a full power-loss event; losing WiFi alone (board stays powered) doesn't hit this path at all, since the internal clock keeps ticking.
+
+**MQTT topics summary**:
+| Topic | Direction | Payload |
+|---|---|---|
+| `century-connect/pump/schedule/set` | subscribe (command) | JSON array of `{time, rpm}` |
+| `century-connect/pump/schedule` | publish (retained state) | same JSON, echoed back |
+| `century-connect/pump/override/set` | subscribe (command) | JSON `{rpm, duration_s}` |
+| `century-connect/pump/override` | publish (state) | JSON `{active, rpm, remaining_s}` |
+| `century-connect/pump/priming` | publish (state) | JSON `{active, remaining_s}` |
+| `century-connect/pump/priming/duration/set` | subscribe (command) | plain integer seconds |
+| `century-connect/pump/priming/duration` | publish (retained state) | plain integer seconds, echoed back |
+| `century-connect/pump/status` | publish (state) | `"running"` / `"stopped"` |
+| `century-connect/pump/rpm` | publish (state) | confirmed RPM from the motor's own reply |
+| `century-connect/pump/watts` | publish (state) | confirmed watts |
+| `century-connect/debug/tx`, `.../rx` | publish (debug) | raw hex, every frame sent/received — kept for ongoing diagnostics, not just bring-up |
+| `century-connect/status` | publish (retained, LWT) | `"online"` / `"offline"` |
+
+Superseded: the earlier `set_rpm` command topic (untimed manual override) — removed in favor of the timed override above, since an untimed manual command doesn't fit cleanly once a persistent schedule exists.
+
+`mqtt.setBufferSize(1024)` set explicitly — PubSubClient's default 256-byte buffer is too small for schedule JSON payloads with several entries.
+
+## Priming (2026-08-20)
+
+The motor's own native schedules (Set A/B, per the manual's schedule tables) always run "3 minute prime @ 3450 RPM" whenever starting from a stopped position, before settling into the schedule's actual target speed — this clears trapped air from the pump basket/suction line so it can build suction. **Century Connect Automation Mode has no built-in priming of its own** — the automation system (us) is fully responsible for commanded RPM, so without this, an automation-driven start would skip straight to the target speed with no priming step at all.
+
+Replicated in `src/main.cpp`: `PRIMING_RPM = 3450` (fixed). Duration defaults to 1 minute (`PRIMING_DURATION_DEFAULT_MS`, shortened from the motor's native 3-minute default per user decision) but — unlike the priming-in-progress state itself — **is configurable and persisted in NVS** (key `priming_s`, same `"century"` namespace as the schedule), since it's a configuration value rather than a transient runtime condition. Set via `century-connect/pump/priming/duration/set` (plain integer seconds, 0-600 sanity-clamped via `PRIMING_DURATION_MAX_MS`); current value echoed retained on `century-connect/pump/priming/duration` and republished on every MQTT (re)connect.
+
+**Trigger condition**: uses the motor's own confirmed status reply (`pumpConfirmedRunning`, updated only on a valid `pollStatus()` reply — not our own last-commanded intent) as the source of truth for "was it actually stopped." This makes it robust to reboots, faults, or the motor being controlled some other way outside our firmware — a missed/failed status poll leaves `pumpConfirmedRunning` at its last known value rather than flipping it, so a transient comms glitch can't spuriously re-trigger priming. Defaults to `false` at boot (safe: worst case is priming an already-running pump, which is harmless — just briefly runs it at max speed).
+
+Priming takes priority over whatever the schedule/override's target RPM is for its duration, and aborts early if the desired state changes back to stopped mid-prime (e.g. an override gets cancelled) rather than needlessly priming a pump about to be stopped anyway. The priming-*in-progress* state itself is ephemeral like override — not persisted, a reboot re-evaluates from scratch using the fresh `pumpConfirmedRunning` default — only the *duration setting* survives reboot.
+
+**Bench-verified (2026-08-20, desk test, motor not connected, same style as the earlier schedule-engine test)**: pushed a schedule with a nonzero entry active at the time; priming correctly triggered, sent the max-RPM frame (`10 02 78 44 00 E8 35 EB 10 03`, hand-verified as 3450 RPM), and `pump/priming` counted down correctly. Changed the duration mid-cycle (`priming/duration/set` → `10`); confirmed it did *not* affect the already-in-progress 60s cycle (counted down 29→26→...→0 fully), then correctly applied to the *next* triggered cycle (counted 9→6→3→0). After each cycle, it correctly reverted to the schedule's actual RPM frame (`...00 20 1C...` = 1800 RPM, hand-verified) for exactly one poll interval.
+
+**Observed and expected**: since the motor isn't actually connected on the bench, `pollStatus()` never gets a real reply, so `pumpConfirmedRunning` can never become `true`, so priming re-triggers every cycle after reverting (prime → one cycle at target RPM → re-prime → ...), rather than staying settled. This is correct given the design — it'll resolve once wired to the real motor, where a genuine confirmed "running" status will let it settle normally after one priming cycle. **NVS persistence of the duration setting confirmed 2026-08-20**: set to `45` (distinct from the default `60`), a genuine full USB unplug/replug, then verified two ways: the retained `priming/duration` topic still read `45` — but since that topic is retained, that alone doesn't prove the *device* reloaded it correctly (a stale broker-held retained message would look identical if the device had actually reset to the default and never republished). So also watched a live priming cycle's countdown, which started at `remaining_s: 44` (~45, caught mid-first-tick) rather than `60` — genuine evidence of the device's own in-RAM state post-reboot, not just a possibly-stale retained value. Confirmed for real.
+
+Not yet re-verified against the real motor.
+
+## Schedule engine bench-verified (2026-08-20, desk test, motor not connected)
+
+All done with the AtomS3 on USB power only, disconnected from the motor (`debug/rx` = `(no response)` throughout, expected) — verifying the schedule/override *logic* itself, independent of the still-separately-confirmed Jandy wire protocol:
+
+- **Default safe state**: with no schedule ever set, the firmware correctly sent the dedicated Stop command (`10 02 78 42 CC 10 03`) every poll cycle and reported `pump/rpm` = `0`.
+- **Schedule accept + correct encoding**: pushed `[{"time":"00:00","rpm":0},{"time":"14:00","rpm":2200},{"time":"15:00","rpm":0}]` at 14:48 local time; firmware correctly picked the 14:00 entry and sent `10 02 78 44 00 60 22 50 10 03` — hand-verified this decodes to exactly 2200 RPM. Also confirms NTP + the `America/New_York` POSIX TZ string are both working correctly (it picked the right entry for the actual real time, not the boot-relative fallback).
+- **Override timer**: pushed `{"rpm":3000,"duration_s":12}`; TX frame correctly switched to `10 02 78 44 00 E0 2E DC 10 03` (3000 RPM), `pump/override` counted down `remaining_s`, and the instant it hit zero the firmware reverted to the schedule's frame (`...00 60 22...`) with no gap or manual intervention.
+- **NVS persistence across a genuine power cycle**: fully unplugged the AtomS3's USB-C cable (its only power source in this bench setup) and reconnected it. Without any MQTT republish, `pump/schedule` came back with the same schedule and the TX frame immediately resumed `10 02 78 44 00 60 22 50 10 03` — confirming NVS reload + NTP re-sync both work correctly after a real power loss, not just a soft reset. (First attempt at this test was inconclusive — an accidental USB blip that may not have actually cut power — so this was deliberately redone with a confirmed full unplug before trusting the result.)
+- **Override correctly did NOT survive** the same power cycle — came back `{"active":false}` as designed (ephemeral, not written to NVS).
+
+Not yet tested: the fallback-clock behavior (boot-before-NTP-sync) specifically, since WiFi is reliably available both at the desk and the pad — would need to deliberately block NTP to exercise that path. Also not yet tested against the real motor (only against `(no response)`) — next real-hardware test is confirming the schedule engine's commands get real ACKs at the pad, same as the original protocol verification.
+
+## Open items / next steps (as of 2026-08-20)
+
+1. Take the schedule-verified firmware back to the pad, wire to the motor, and confirm the schedule/override commands get real ACKs (not just `(no response)`) — the logic is now bench-proven, this is the last step to close the loop on real hardware.
+2. HA-side integration: MQTT discovery config so the pump shows up as a proper entity (sensor entities for status/rpm/watts, a way to edit the schedule from the HA UI — likely a text/JSON helper rather than native schedule-editing support, and a service/script for triggering an override) rather than requiring manual YAML or raw MQTT publishes.
+3. Longer-term: revisit the ESPHome external component port (deferred per the framework decision above) once this is solid.
+4. Not yet handled: read ID (0x46) — low priority, not needed for control/telemetry.
