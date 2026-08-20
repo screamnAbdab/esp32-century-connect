@@ -3,6 +3,7 @@
 #include <PubSubClient.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
+#include <ArduinoOTA.h>
 #include <time.h>
 #include "secrets.h"
 
@@ -35,6 +36,11 @@ static const uint32_t PRIMING_DURATION_MAX_MS = 600000UL;    // 10 minute sanity
 static const char *NTP_SERVER1 = "pool.ntp.org";
 static const char *NTP_SERVER2 = "time.nist.gov";
 static const char *TIMEZONE_POSIX = "EST5EDT,M3.2.0/2,M11.1.0/2"; // America/New_York
+
+// OTA hostname -- advertised via mDNS as century-connect.local, so PlatformIO
+// can find the device on the network without a hardcoded IP:
+//   pio run -t upload --upload-port century-connect.local
+static const char *OTA_HOSTNAME = "century-connect";
 
 static const char *MQTT_TOPIC_TX = "century-connect/debug/tx";
 static const char *MQTT_TOPIC_RX = "century-connect/debug/rx";
@@ -392,6 +398,22 @@ bool parseReplyEnvelope(const uint8_t *rx, size_t rxLen, uint8_t &replyCmd,
   return true;
 }
 
+// Go (0x41): originally assumed to be just a ping/keepalive -- that's what the
+// very first bring-up sketch used it for, and how CLAUDE.md's protocol table
+// described it. Found 2026-08-20: real captured traffic (aqualinkd's epump.h)
+// shows it sent continuously and repeatedly throughout an entire real Jandy
+// panel <-> ePump session, interleaved with status/RPM/watts on the same
+// rotating cadence -- not a one-time hello. Hypothesis: this may be required,
+// alongside the continuously-resent RPM setpoint, to actually keep the pump
+// running -- not confirmed yet. Discovered after the schedule-engine rewrite
+// (which dropped 0x41 entirely in favor of just 0x43/0x44/0x45/0x42) got
+// clean RPM-set ACKs from the real motor with the pump never physically
+// running.
+void sendGo() {
+  uint8_t rxBuf[16];
+  sendFrameAndReceive(0x41, nullptr, 0, rxBuf, sizeof(rxBuf));
+}
+
 // Status (0x43): sent with no data, confirmed safe/side-effect-free by extensive
 // real captured traffic (aqualinkd's epump.h logs the real panel polling this
 // every ~10s indefinitely with no state change).
@@ -481,6 +503,10 @@ void setup() {
   connectWiFi();
   configTzTime(TIMEZONE_POSIX, NTP_SERVER1, NTP_SERVER2);
 
+  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.begin();
+
   mqtt.setBufferSize(1024); // default 256 is too small for schedule JSON payloads
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
   mqtt.setCallback(onMqttMessage);
@@ -489,12 +515,14 @@ void setup() {
 
 void loop() {
   connectWiFi();
+  ArduinoOTA.handle();
   if (!mqtt.connected()) connectMQTT();
   mqtt.loop();
 
   if (millis() - lastPollAt >= POLL_INTERVAL_MS) {
     lastPollAt = millis();
 
+    sendGo();
     pollStatus();
     pollWatts();
 
