@@ -4,6 +4,8 @@ ESP32 firmware to control a Century VGreen Evo variable-speed pool pump motor ov
 
 ## Status: end-to-end pump control CONFIRMED against real hardware (2026-08-20) — the schedule engine, priming, and override all drive the real motor correctly, visually/audibly confirmed running by the user, not just protocol-level ACKs. Next: Home Assistant MQTT discovery integration (see docs/MQTT_API.md for the topic surface to build it on).
 
+**Deployed firmware: `mqtt-v0.2.1`** (Arduino/PlatformIO, `src/main.cpp`) — this is the exact git tag currently flashed to the physical device at the pad. `main` may be ahead of this (e.g. in-progress ESPHome work below) without that being what's actually running the motor. **Update this line every time a build is flashed to the real hardware** (OTA or USB) — tag the commit at flash time (`git tag -a mqtt-vX.Y.Z <commit>`) and record it here, so a future session (or a future patch) knows the true baseline to branch from instead of guessing from `main` HEAD.
+
 ## Development environment
 
 PlatformIO is not installed system-wide — this is a Gentoo system with an externally-managed Python, so `pip install` at the system level is blocked. Instead, PlatformIO (and `paho-mqtt`, used for ad-hoc MQTT verification from the shell) live in a dedicated venv at `~/.platformio-venv`. Use `~/.platformio-venv/bin/pio ...` for all builds/uploads (e.g. `~/.platformio-venv/bin/pio run --target upload --upload-port /dev/ttyACM0`).
