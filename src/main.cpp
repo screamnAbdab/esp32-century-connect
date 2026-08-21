@@ -15,7 +15,12 @@ static const int RS485_TX_PIN = 6;
 static const uint32_t RS485_BAUD = 9600;
 static const uint8_t PUMP_ADDR = 0x78; // motor address 1
 
-static const uint32_t POLL_INTERVAL_MS = 3000;
+// The real captured Jandy panel<->ePump traffic (aqualinkd's epump.h) doesn't
+// send everything every cycle -- it alternates between two bursts roughly
+// this far apart (a "control" burst: RPM+Go, and a "telemetry" burst:
+// Status+Watts), giving each message type an effective ~11s period. See
+// loop() for the alternation.
+static const uint32_t HALF_CYCLE_INTERVAL_MS = 5500;
 static const uint32_t RESPONSE_WINDOW_MS = 300;
 
 static const uint16_t RPM_MAX = 3450;
@@ -66,6 +71,7 @@ PubSubClient mqtt(wifiClient);
 Preferences prefs;
 
 uint32_t lastPollAt = 0;
+bool controlHalfCycleNext = true; // alternates control (RPM/Go or Stop) vs. telemetry (Status/Watts) bursts
 
 // --- Persistent schedule (survives reboot/power loss, lives in NVS flash) ---
 // "From this time-of-day until the next entry, run at this RPM." Sorted
@@ -532,54 +538,64 @@ void loop() {
   if (!mqtt.connected()) connectMQTT();
   mqtt.loop();
 
-  if (millis() - lastPollAt >= POLL_INTERVAL_MS) {
+  if (millis() - lastPollAt >= HALF_CYCLE_INTERVAL_MS) {
     lastPollAt = millis();
 
-    pollStatus();
-    pollWatts();
-
-    if (overrideActive && millis() >= overrideEndMillis) {
-      overrideActive = false;
-      Serial.println("Override expired, resuming schedule");
-    }
-
-    uint16_t desiredRpm; // what the schedule/override wants, before priming is applied
-    if (overrideActive) {
-      desiredRpm = overrideRpm;
-    } else {
-      bool realTime;
-      int minuteOfDay = currentMinuteOfDay(realTime);
-      desiredRpm = scheduledRpmForMinute(minuteOfDay);
-      if (!realTime) {
-        Serial.println("(clock not yet synced -- using boot-relative fallback time)");
+    if (controlHalfCycleNext) {
+      if (overrideActive && millis() >= overrideEndMillis) {
+        overrideActive = false;
+        Serial.println("Override expired, resuming schedule");
       }
-    }
 
-    // Start priming if we're about to go from confirmed-not-running to running.
-    if (!priming && desiredRpm > 0 && !pumpConfirmedRunning) {
-      priming = true;
-      primingEndMillis = millis() + primingDurationMs;
-      Serial.println("Starting priming cycle (1 min @ max RPM)");
-    }
-    // Finish priming once its timer elapses.
-    if (priming && millis() >= primingEndMillis) {
-      priming = false;
-    }
-    // Abort priming early if the desired state changed back to stopped
-    // (e.g. an override was cancelled mid-prime) -- no point priming a pump
-    // we're about to stop anyway.
-    if (priming && desiredRpm == 0) {
-      priming = false;
-    }
+      uint16_t desiredRpm; // what the schedule/override wants, before priming is applied
+      if (overrideActive) {
+        desiredRpm = overrideRpm;
+      } else {
+        bool realTime;
+        int minuteOfDay = currentMinuteOfDay(realTime);
+        desiredRpm = scheduledRpmForMinute(minuteOfDay);
+        if (!realTime) {
+          Serial.println("(clock not yet synced -- using boot-relative fallback time)");
+        }
+      }
 
-    uint16_t targetRpm = priming ? PRIMING_RPM : desiredRpm;
+      // Start priming if we're about to go from confirmed-not-running to running.
+      // pumpConfirmedRunning is only refreshed on the telemetry half-cycle (see
+      // below), so this reads a value up to one half-cycle (~5-6s) old -- fine,
+      // same order of staleness the real panel itself operates under.
+      if (!priming && desiredRpm > 0 && !pumpConfirmedRunning) {
+        priming = true;
+        primingEndMillis = millis() + primingDurationMs;
+        Serial.println("Starting priming cycle (1 min @ max RPM)");
+      }
+      // Finish priming once its timer elapses.
+      if (priming && millis() >= primingEndMillis) {
+        priming = false;
+      }
+      // Abort priming early if the desired state changed back to stopped
+      // (e.g. an override was cancelled mid-prime) -- no point priming a pump
+      // we're about to stop anyway.
+      if (priming && desiredRpm == 0) {
+        priming = false;
+      }
 
-    if (targetRpm > 0) {
-      sendGo();
-      commandRpm(targetRpm);
+      uint16_t targetRpm = priming ? PRIMING_RPM : desiredRpm;
+
+      if (targetRpm > 0) {
+        // Order matches the real captured Jandy panel<->ePump traffic
+        // (aqualinkd's epump.h): RPM setpoint first, then Go.
+        commandRpm(targetRpm);
+        sendGo();
+      } else {
+        commandStop();
+      }
     } else {
-      commandStop();
+      // Telemetry half-cycle: matches the real panel polling Status/Watts on
+      // its own alternating ~5-6s cadence rather than every tick.
+      pollStatus();
+      pollWatts();
     }
+    controlHalfCycleNext = !controlHalfCycleNext;
 
     if (mqtt.connected()) {
       JsonDocument overrideDoc;
