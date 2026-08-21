@@ -1,0 +1,45 @@
+# Host-platform test fixture for the century_connect Phase 1 (Go/Status/Watts)
+# component. No ESP32 hardware involved -- compiles as a native binary and
+# talks over a real virtual serial port (a pty pair) to a mock-motor fixture
+# (see conftest.py) that replays real captured Jandy ePump traffic.
+#
+# `port` below is a stable alias path, not a real device -- the test harness
+# (re)creates it as a symlink pointing at a fresh pty for each test. The
+# binary is compiled once per test session (this path is baked in at compile
+# time) and reused; only the symlink target changes between tests.
+
+esphome:
+  name: century-connect-test
+
+host:
+
+api:
+
+logger:
+  level: DEBUG
+
+external_components:
+  - source:
+      type: local
+      path: ../../components
+    components: [century_connect]
+
+uart:
+  id: rs485_uart
+  port: /tmp/century_connect_test_uart
+  baud_rate: 9600
+
+century_connect:
+  id: pump
+  uart_id: rs485_uart
+  update_interval: 1s
+
+sensor:
+  - platform: century_connect
+    century_connect_id: pump
+    name: "Pump Watts"
+
+binary_sensor:
+  - platform: century_connect
+    century_connect_id: pump
+    name: "Pump Running"

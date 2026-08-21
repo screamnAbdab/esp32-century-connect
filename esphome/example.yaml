@@ -1,0 +1,65 @@
+# Example ESPHome configuration for the Century Connect external component.
+#
+# Targets: Century VGreen Evo (and other Century Connect-equipped Century/
+# Regal variable speed pump motors) in Century Connect Automation Mode
+# (DIP switches #3 and #4 both ON). If your motor only has a single DIP
+# switch for a standalone Modbus mode, this is the WRONG project for you --
+# see https://github.com/gazoodle/CenturyVSPump instead.
+#
+# Hardware: M5Stack AtomS3 Lite + Atomic RS485 Base (or equivalent ESP32 +
+# RS-485 transceiver). See the repo's CLAUDE.md for full wiring detail.
+#
+# Copy this file, fill in your own secrets in secrets.yaml, and flash with:
+#   esphome run example.yaml
+
+esphome:
+  name: century-connect-pump
+
+esp32:
+  board: esp32-s3-devkitc-1  # generic ESP32-S3 config; AtomS3 Lite has no
+                              # dedicated ESPHome board entry as of this
+                              # writing -- untested against real hardware yet
+  variant: esp32s3
+  framework:
+    type: arduino
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [century_connect]
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+api:
+
+ota:
+  - platform: esphome
+
+logger:
+
+# RS-485 link to the motor. RX = GPIO5, TX = GPIO6 on the Atomic RS485 Base;
+# DE/RE is handled on-board by the base's own auto-direction circuit, no
+# GPIO needed here. 9600 8N1, confirmed against real hardware.
+uart:
+  id: rs485_uart
+  baud_rate: 9600
+  rx_pin: GPIO5
+  tx_pin: GPIO6
+
+century_connect:
+  id: pump
+  uart_id: rs485_uart
+  update_interval: 3s
+
+sensor:
+  - platform: century_connect
+    century_connect_id: pump
+    name: "Pump Watts"
+
+binary_sensor:
+  - platform: century_connect
+    century_connect_id: pump
+    name: "Pump Running"

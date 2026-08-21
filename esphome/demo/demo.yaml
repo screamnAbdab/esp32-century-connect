@@ -1,0 +1,50 @@
+# Persistent mock-pump device for prototyping Home Assistant dashboards/cards
+# (e.g. a scheduling card) against the century_connect ESPHome component,
+# with no physical hardware involved. See run_demo.py, which compiles and
+# runs this, feeding it a simulated pump lifecycle over a virtual serial
+# port instead of a real RS-485 link.
+#
+# Named and labeled distinctly from both the real Arduino/MQTT device
+# (`century-connect`) and the pytest suite's binary (`century-connect-test`)
+# so it's unmistakable in the Home Assistant UI. Remove it from HA (Settings
+# -> Devices & Services -> Century Connect Pump (DEMO) -> Delete) when done.
+
+esphome:
+  name: century-connect-demo
+  friendly_name: "Century Connect Pump (DEMO)"
+
+host:
+
+api:
+
+ota:
+  - platform: esphome
+
+logger:
+  level: INFO
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [century_connect]
+
+uart:
+  id: rs485_uart
+  port: /tmp/century_connect_demo_uart
+  baud_rate: 9600
+
+century_connect:
+  id: pump
+  uart_id: rs485_uart
+  update_interval: 3s
+
+sensor:
+  - platform: century_connect
+    century_connect_id: pump
+    name: "Pump Watts (DEMO)"
+
+binary_sensor:
+  - platform: century_connect
+    century_connect_id: pump
+    name: "Pump Running (DEMO)"
