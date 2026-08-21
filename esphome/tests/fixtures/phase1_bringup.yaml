@@ -1,7 +1,9 @@
-# Host-platform test fixture for the century_connect Phase 1 (Go/Status/Watts)
-# component. No ESP32 hardware involved -- compiles as a native binary and
-# talks over a real virtual serial port (a pty pair) to a mock-motor fixture
-# (see conftest.py) that replays real captured Jandy ePump traffic.
+# Host-platform test fixture for the century_connect component. No ESP32
+# hardware involved -- compiles as a native binary and talks over a real
+# virtual serial port (a pty pair) to a mock-motor fixture (see conftest.py)
+# that replays real captured Jandy ePump traffic. Despite the filename
+# (kept to avoid touching conftest.py's path constant), this now covers
+# both Phase 1 (Go/Status/Watts) and Phase 2 (schedule/priming/override).
 #
 # `port` below is a stable alias path, not a real device -- the test harness
 # (re)creates it as a symlink pointing at a fresh pty for each test. The
@@ -14,9 +16,19 @@ esphome:
 host:
 
 api:
+  custom_services: true
 
 logger:
   level: DEBUG
+
+# sntp: isn't supported on host: platform -- homeassistant: is (answered
+# automatically by aioesphomeapi's built-in GetTimeRequest handler with the
+# real local system time), giving real, valid ESPTime here. Production
+# builds (example.yaml/demo.yaml) correctly use sntp: instead.
+time:
+  - platform: homeassistant
+    id: ha_time
+    timezone: EST5EDT,M3.2.0/2,M11.1.0/2
 
 external_components:
   - source:
@@ -32,14 +44,34 @@ uart:
 century_connect:
   id: pump
   uart_id: rs485_uart
+  time_id: ha_time
   update_interval: 1s
 
 sensor:
   - platform: century_connect
     century_connect_id: pump
+    type: watts
     name: "Pump Watts"
+  - platform: century_connect
+    century_connect_id: pump
+    type: rpm
+    name: "Pump RPM"
+  - platform: century_connect
+    century_connect_id: pump
+    type: override_remaining
+    name: "Pump Override Remaining"
 
 binary_sensor:
   - platform: century_connect
     century_connect_id: pump
+    type: running
     name: "Pump Running"
+  - platform: century_connect
+    century_connect_id: pump
+    type: priming
+    name: "Pump Priming"
+
+text_sensor:
+  - platform: century_connect
+    century_connect_id: pump
+    name: "Pump Schedule"

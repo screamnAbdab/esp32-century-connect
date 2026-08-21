@@ -33,12 +33,25 @@ wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
 
+# custom_services is required -- the component registers set_schedule and
+# override as native HA services (exposed as esphome.<device>_set_schedule
+# / esphome.<device>_override). Compilation fails without this.
 api:
+  custom_services: true
 
 ota:
   - platform: esphome
 
 logger:
+
+# Schedule lookups need real time-of-day. Same TZ string verified against
+# real hardware on the Arduino build (mqtt-v0.2.2) -- see CLAUDE.md. If NTP
+# hasn't synced yet, the component falls back to a boot-relative synthetic
+# clock so the schedule still runs.
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: EST5EDT,M3.2.0/2,M11.1.0/2
 
 # RS-485 link to the motor. RX = GPIO5, TX = GPIO6 on the Atomic RS485 Base;
 # DE/RE is handled on-board by the base's own auto-direction circuit, no
@@ -49,17 +62,56 @@ uart:
   rx_pin: GPIO5
   tx_pin: GPIO6
 
+# 5.5s: matches the alternating control/telemetry cadence verified against
+# real hardware on the Arduino build (mqtt-v0.2.2) -- see CLAUDE.md.
 century_connect:
   id: pump
   uart_id: rs485_uart
-  update_interval: 3s
+  time_id: sntp_time
+  update_interval: 5500ms
 
 sensor:
   - platform: century_connect
     century_connect_id: pump
+    type: watts
     name: "Pump Watts"
+  - platform: century_connect
+    century_connect_id: pump
+    type: rpm
+    name: "Pump RPM"
+  - platform: century_connect
+    century_connect_id: pump
+    type: override_remaining
+    name: "Pump Override Remaining"
 
 binary_sensor:
   - platform: century_connect
     century_connect_id: pump
+    type: running
     name: "Pump Running"
+  - platform: century_connect
+    century_connect_id: pump
+    type: priming
+    name: "Pump Priming"
+
+text_sensor:
+  - platform: century_connect
+    century_connect_id: pump
+    name: "Pump Schedule"
+
+# To set the schedule from Home Assistant (Developer Tools -> Actions, an
+# automation, or a script):
+#   service: esphome.century_connect_pump_set_schedule
+#   data:
+#     schedule_json: '[{"time":"00:00","rpm":0},{"time":"05:00","rpm":3250}]'
+#
+# To trigger a temporary override:
+#   service: esphome.century_connect_pump_override
+#   data:
+#     rpm: 2200
+#     duration_s: 300
+#
+# To set the priming duration (default 60s, matches the Arduino build):
+#   service: esphome.century_connect_pump_set_priming_duration
+#   data:
+#     seconds: 60

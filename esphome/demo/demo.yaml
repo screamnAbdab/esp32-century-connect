@@ -1,8 +1,10 @@
 # Persistent mock-pump device for prototyping Home Assistant dashboards/cards
 # (e.g. a scheduling card) against the century_connect ESPHome component,
 # with no physical hardware involved. See run_demo.py, which compiles and
-# runs this, feeding it a simulated pump lifecycle over a virtual serial
-# port instead of a real RS-485 link.
+# runs this, feeding it a simulated motor over a virtual serial port instead
+# of a real RS-485 link. Now that Phase 2 exists, this runs the component's
+# real schedule/priming/override engine -- the mock motor just honestly
+# confirms whatever RPM it's told, no separate fake schedule needed.
 #
 # Named and labeled distinctly from both the real Arduino/MQTT device
 # (`century-connect`) and the pytest suite's binary (`century-connect-test`)
@@ -16,12 +18,22 @@ esphome:
 host:
 
 api:
+  custom_services: true
 
 ota:
   - platform: esphome
 
 logger:
   level: INFO
+
+# sntp: isn't supported on host: platform. homeassistant: is the correct
+# choice here anyway (not just a workaround) -- this device is meant to be
+# added to a real HA instance, which natively answers time requests over
+# the API.
+time:
+  - platform: homeassistant
+    id: ha_time
+    timezone: EST5EDT,M3.2.0/2,M11.1.0/2
 
 external_components:
   - source:
@@ -37,14 +49,34 @@ uart:
 century_connect:
   id: pump
   uart_id: rs485_uart
-  update_interval: 3s
+  time_id: ha_time
+  update_interval: 5500ms
 
 sensor:
   - platform: century_connect
     century_connect_id: pump
+    type: watts
     name: "Pump Watts (DEMO)"
+  - platform: century_connect
+    century_connect_id: pump
+    type: rpm
+    name: "Pump RPM (DEMO)"
+  - platform: century_connect
+    century_connect_id: pump
+    type: override_remaining
+    name: "Pump Override Remaining (DEMO)"
 
 binary_sensor:
   - platform: century_connect
     century_connect_id: pump
+    type: running
     name: "Pump Running (DEMO)"
+  - platform: century_connect
+    century_connect_id: pump
+    type: priming
+    name: "Pump Priming (DEMO)"
+
+text_sensor:
+  - platform: century_connect
+    century_connect_id: pump
+    name: "Pump Schedule (DEMO)"

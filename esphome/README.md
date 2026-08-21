@@ -19,13 +19,20 @@ which targets exactly that generation.
 
 ## Status
 
-Protocol bring-up (status, watts, and the `Go` command that's required for
-the motor to actually run rather than just acknowledge commands) is ported
-and compiles clean. **Not yet flashed or verified against real hardware** —
-see the parent repo's `CLAUDE.md` for the full verification history against
-the Arduino/MQTT implementation this was ported from, and `docs/schedule.json`
-/ `docs/MQTT_API.md` for a working reference of the full feature set (schedule,
-priming, override) this component is being brought up to parity with.
+Full feature parity with the Arduino/MQTT implementation: protocol layer
+(status, watts, RPM, stop, the `Go` command required for the motor to
+actually run), plus a persistent schedule, priming, and ephemeral override,
+using ESPHome-native mechanisms (`global_preferences`, `time:`) instead of
+Arduino's `Preferences`/`configTzTime`. Verified against real captured Jandy
+ePump traffic via a host-platform pytest suite (`tests/`) — no physical
+hardware needed to run those. **Not yet flashed or verified against a real
+motor.** See the parent repo's `CLAUDE.md` for the full verification history.
+
+The schedule and override are edited via native Home Assistant services
+rather than MQTT topics — see the comments at the bottom of `example.yaml`
+for the exact service calls, and `docs/MQTT_API.md` for the semantics they
+match (the Arduino build's schedule/priming/override behavior, which this
+is a direct port of).
 
 ## Usage
 

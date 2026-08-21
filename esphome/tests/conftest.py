@@ -17,7 +17,9 @@ from __future__ import annotations
 import asyncio
 import os
 import pty
+import shutil
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
 
@@ -114,16 +116,26 @@ class Harness:
     """One running instance of the compiled component, wired to a MockMotor,
     with a connected native-API client for making assertions."""
 
-    def __init__(self, binary: str):
+    def __init__(self, binary: str, pref_dir: str | None = None):
         self._binary = binary
         self.motor: MockMotor | None = None
         self.client: aioesphomeapi.APIClient | None = None
         self._proc: subprocess.Popen | None = None
         self._master_fd: int | None = None
         self._entities_by_key: dict[int, str] = {}
+        self._services_by_name: dict[str, object] = {}
         self._states: dict[str, object] = {}
         self._log_lines: list[str] = []
         self._log_thread: threading.Thread | None = None
+        # Host-platform preferences (the NVS/global_preferences equivalent)
+        # persist to a real file keyed by the device name (see
+        # esphome/components/host/preferences.cpp), which is FIXED in our
+        # fixture YAML -- so every test would otherwise share one file
+        # across the whole session. Give each Harness its own isolated
+        # ESPHOME_PREFDIR unless the caller explicitly wants to share one
+        # (e.g. to test persistence across a real process restart).
+        self._owns_pref_dir = pref_dir is None
+        self.pref_dir = pref_dir or tempfile.mkdtemp(prefix="century_connect_test_prefs_")
 
     async def start(self) -> MockMotor:
         """Opens a fresh virtual serial port and returns the MockMotor for
@@ -143,8 +155,9 @@ class Harness:
     async def launch(self) -> None:
         """Starts the component binary and connects the API client. Call
         after configuring and starting the MockMotor returned by start()."""
+        env = dict(os.environ, ESPHOME_PREFDIR=self.pref_dir)
         self._proc = subprocess.Popen(
-            [self._binary], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            [self._binary], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env
         )
         self._log_thread = threading.Thread(target=self._drain_log, daemon=True)
         self._log_thread.start()
@@ -161,9 +174,19 @@ class Harness:
         else:
             raise RuntimeError(f"Component API never came up: {last_error}")
 
-        entities, _services = await self.client.list_entities_services()
+        entities, services = await self.client.list_entities_services()
         self._entities_by_key = {e.key: e.object_id for e in entities if hasattr(e, "key")}
+        self._services_by_name = {s.name: s for s in services}
         self.client.subscribe_states(self._on_state)
+
+    async def call_service(self, name: str, **kwargs) -> None:
+        """Calls a native API service registered by the component (e.g.
+        set_schedule, override) -- the same mechanism Home Assistant itself
+        uses, via aioesphomeapi.APIClient.execute_service()."""
+        service = self._services_by_name.get(name)
+        if service is None:
+            raise AssertionError(f"No such service '{name}' (known: {list(self._services_by_name)})")
+        await self.client.execute_service(service, kwargs)
 
     def _drain_log(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
@@ -191,6 +214,29 @@ class Harness:
             f"Never received a state for '{object_id}' within {timeout}s "
             f"(seen so far: {self._states})"
         )
+
+    async def wait_for_value(self, object_id: str, expected, timeout: float = 5.0):
+        """Like wait_for_state, but waits for the state to actually BECOME
+        `expected` -- necessary once an entity already has some earlier
+        value cached (e.g. checking an override took effect after the
+        schedule already published a different RPM); wait_for_state alone
+        would just return that stale value immediately."""
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            if self._states.get(object_id) == expected:
+                return
+            await asyncio.sleep(0.05)
+        raise AssertionError(
+            f"'{object_id}' never became {expected!r} within {timeout}s "
+            f"(last seen: {self._states.get(object_id)!r})"
+        )
+
+    def last_state(self, object_id: str):
+        """Returns the most recently received state for object_id (or None
+        if none has arrived yet) without waiting -- for asserting a value
+        stays put after wait_for_state already confirmed an initial one."""
+        return self._states.get(object_id)
 
     async def assert_no_state(self, object_id: str, within: float = 2.0) -> None:
         await asyncio.sleep(within)
@@ -222,6 +268,8 @@ class Harness:
                 os.close(self._master_fd)
             except OSError:
                 pass
+        if self._owns_pref_dir:
+            shutil.rmtree(self.pref_dir, ignore_errors=True)
 
 
 @pytest.fixture(scope="session")
