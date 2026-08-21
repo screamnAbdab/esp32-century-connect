@@ -409,6 +409,13 @@ bool parseReplyEnvelope(const uint8_t *rx, size_t rxLen, uint8_t &replyCmd,
 // (which dropped 0x41 entirely in favor of just 0x43/0x44/0x45/0x42) got
 // clean RPM-set ACKs from the real motor with the pump never physically
 // running.
+//
+// IMPORTANT (found 2026-08-21): only call this when the pump is meant to be
+// running. Calling it unconditionally every poll cycle -- including cycles
+// where commandStop() is about to be sent -- kept the motor confirmed
+// "running" (status 0x0B) and drawing real power (~1280W) continuously,
+// audibly restarting every ~3s, regardless of the trailing Stop command.
+// commandStop() alone does not need Go paired with it.
 void sendGo() {
   uint8_t rxBuf[16];
   sendFrameAndReceive(0x41, nullptr, 0, rxBuf, sizeof(rxBuf));
@@ -487,6 +494,12 @@ void commandStop() {
   sendFrameAndReceive(0x42, nullptr, 0, rxBuf, sizeof(rxBuf));
   if (mqtt.connected()) {
     mqtt.publish(MQTT_TOPIC_PUMP_RPM, "0");
+    // pollWatts() just published whatever the motor's 0x45 reply said, but
+    // confirmed 2026-08-21 (motor power-cycled, and separately tested live
+    // under Go + 0x44 RPM=0) that the motor always returns a fixed ~1280W
+    // for that query whenever real RPM is ~0, regardless of command
+    // sequence -- not a live reading. Overwrite it with the true value here.
+    mqtt.publish(MQTT_TOPIC_PUMP_WATTS, "0");
   }
 }
 
@@ -522,7 +535,6 @@ void loop() {
   if (millis() - lastPollAt >= POLL_INTERVAL_MS) {
     lastPollAt = millis();
 
-    sendGo();
     pollStatus();
     pollWatts();
 
@@ -563,6 +575,7 @@ void loop() {
     uint16_t targetRpm = priming ? PRIMING_RPM : desiredRpm;
 
     if (targetRpm > 0) {
+      sendGo();
       commandRpm(targetRpm);
     } else {
       commandStop();
