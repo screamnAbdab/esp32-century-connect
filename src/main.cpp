@@ -451,6 +451,15 @@ void pollStatus() {
 // settable value -- confirmed by real captures where the real panel sends this
 // exact same request repeatedly while only the reply's watts value changes.
 // Safe to poll freely, no control side effect.
+//
+// Byte layout (found 2026-08-21, by cross-checking aqualinkd's epump.h raw
+// bytes against its own logged PDA "WATTS: nnn" display lines): data[2] is
+// just an echo of the query sub-parameter we sent (0x05), NOT part of the
+// value -- the real 16-bit watts value is data[3] (lo) / data[4] (hi). The
+// original "hand-verified" data[2]/data[3] formula only ever matched one
+// coincidental example frame where data[2] and data[4] both happened to be
+// 0x05; every other real capture (and our own real hardware) disagreed with
+// it once cross-checked against an independent reference (the PDA display).
 void pollWatts() {
   static const uint8_t queryData[] = {0x00, 0x05};
   uint8_t rxBuf[32];
@@ -460,9 +469,9 @@ void pollWatts() {
   const uint8_t *data;
   size_t dataLen;
   if (!parseReplyEnvelope(rxBuf, rxLen, replyCmd, data, dataLen)) return;
-  if (replyCmd != 0x1F || dataLen < 4 || data[0] != 0x45) return;
+  if (replyCmd != 0x1F || dataLen < 5 || data[0] != 0x45) return;
 
-  uint16_t watts = (uint16_t)data[2] * 256 + data[3];
+  uint16_t watts = (uint16_t)data[4] * 256 + data[3];
   if (mqtt.connected()) {
     mqtt.publish(MQTT_TOPIC_PUMP_WATTS, String(watts).c_str());
   }
