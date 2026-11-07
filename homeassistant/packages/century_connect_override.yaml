@@ -1,0 +1,128 @@
+# Century Connect pump: timed override controls for Home Assistant.
+#
+# Works with the Arduino/MQTT firmware (mqtt-v0.2.x) as-is: no firmware changes.
+# Everything goes through HA's MQTT integration, which must already be
+# connected to the same broker the device uses.
+#
+# Install:
+#   1. Enable packages in configuration.yaml (once, if not already):
+#        homeassistant:
+#          packages: !include_dir_named packages
+#   2. Copy this file to <config>/packages/century_connect_override.yaml
+#   3. Check config (Developer tools -> YAML -> Check configuration), then restart HA.
+#   4. Optional dashboard card: see ../dashboard/pump_override_card.yaml
+#
+# Topic reference: docs/MQTT_API.md ("Manual override").
+# Reminder: overrides are NOT persisted on the device -- a device reboot
+# silently cancels an active override and the schedule resumes.
+
+input_number:
+  pump_override_rpm:
+    name: Pump override RPM
+    icon: mdi:speedometer
+    min: 0            # 0 = hold the pump stopped (e.g. basket cleaning)
+    max: 3450         # motor max (Evo range is 600-3450 RPM)
+    step: 50
+    initial: 2500
+    mode: slider
+  pump_override_minutes:
+    name: Pump override duration
+    icon: mdi:timer-outline
+    min: 1
+    max: 180
+    step: 1
+    initial: 60
+    unit_of_measurement: min
+    mode: slider
+
+script:
+  # Core script: everything else calls this. Callable from automations too:
+  #   action: script.pump_override
+  #   data: {rpm: 3000, minutes: 20}
+  pump_override:
+    alias: Pump override
+    icon: mdi:pump
+    mode: restart
+    fields:
+      rpm:
+        description: Target RPM. 0 holds the pump stopped; 1-599 is raised to the motor minimum of 600.
+        required: true
+        selector:
+          number: {min: 0, max: 3450, step: 50}
+      minutes:
+        description: How long the override lasts before the schedule resumes.
+        required: true
+        selector:
+          number: {min: 1, max: 180, step: 1, unit_of_measurement: min}
+    sequence:
+      - variables:
+          raw_rpm: "{{ rpm | int(0) }}"
+          safe_rpm: >
+            {% if raw_rpm <= 0 %}0
+            {% elif raw_rpm < 600 %}600
+            {% elif raw_rpm > 3450 %}3450
+            {% else %}{{ raw_rpm }}{% endif %}
+          duration_s: "{{ [minutes | int(0), 1] | max * 60 }}"
+      - action: mqtt.publish
+        data:
+          topic: century-connect/pump/override/set
+          payload: '{"rpm": {{ safe_rpm | int }}, "duration_s": {{ duration_s | int }}}'
+
+  # Uses the two sliders above.
+  start_pump_override:
+    alias: Start pump override
+    icon: mdi:play
+    sequence:
+      - action: script.pump_override
+        data:
+          rpm: "{{ states('input_number.pump_override_rpm') | int(0) }}"
+          minutes: "{{ states('input_number.pump_override_minutes') | int(1) }}"
+
+  cancel_pump_override:
+    alias: Cancel pump override
+    icon: mdi:cancel
+    sequence:
+      - action: mqtt.publish
+        data:
+          topic: century-connect/pump/override/set
+          payload: '{"rpm": 0, "duration_s": 0}'
+
+  # One-tap presets -- edit values to taste.
+  pump_override_boost:
+    alias: "Pump: boost 3000 RPM for 20 min"
+    icon: mdi:rocket-launch
+    sequence:
+      - action: script.pump_override
+        data: {rpm: 3000, minutes: 20}
+
+  pump_override_stop:
+    alias: "Pump: stop for 30 min"
+    icon: mdi:pause-circle
+    sequence:
+      - action: script.pump_override
+        data: {rpm: 0, minutes: 30}
+
+mqtt:
+  binary_sensor:
+    - name: Pump override active
+      unique_id: century_connect_override_active
+      icon: mdi:hand-back-right
+      state_topic: century-connect/pump/override
+      value_template: "{{ 'ON' if value_json.active else 'OFF' }}"
+      json_attributes_topic: century-connect/pump/override
+      availability_topic: century-connect/status
+      payload_available: online
+      payload_not_available: offline
+
+  sensor:
+    - name: Pump override remaining
+      unique_id: century_connect_override_remaining
+      icon: mdi:timer-sand
+      state_topic: century-connect/pump/override
+      # remaining_s is only present while active.
+      value_template: "{{ value_json.remaining_s | default(0) }}"
+      unit_of_measurement: s
+      device_class: duration
+      availability_topic: century-connect/status
+      payload_available: online
+      payload_not_available: offline

@@ -95,6 +95,14 @@ Set Watts:   10 02 78 45 00 05 d4 10 03      → 10 02 00 1f 45 00 05 1d 05 9d 1
 Read ID:     10 02 78 46 00 00 03 d3 10 03   → 10 02 00 20 46 00 00 03 30 30 32 30 00 00 3d 10 03  ("0020")
 ```
 
+## Motor button / freeze protection in Set D (from the Evo manual §4.5.5, checked 2026-11-07)
+
+Source: the full Evo install manual (copy at `eztestpools.com/content/MGT-60-4050-1-ig.pdf`, contains §4.5.5 pp.16-22).
+- **Button is disabled in Set D**: "While connected to an automation system in Schedule Set D, the light ... will be continuously lit. All control functionality of the button user interface will be disabled." No local start/stop/speed/pause.
+- **Only remaining button functions in Set D**: set RS-485 address (press-and-hold 3s → press 1-4 times → hold 3s) and check address (press 3 times → light blinks N). Address N maps to `0x77+N`; the firmware hardcodes `0x78` (address 1), so an accidental re-address would make the motor stop answering — re-address to 1 to recover.
+- **Service Mode** (button start/stop at 2750 RPM) exists but is only triggered from a Pentair EasyTouch/Intellitouch panel; not available under our Jandy emulation.
+- **"While in Schedule Set D, both Freeze Protection and priming are disabled."** Priming is already handled in firmware (see Priming). **Freeze protection is not implemented in either firmware** — the automation side is responsible for it.
+
 ## Physical wiring to the motor (R/B/Y/G connector)
 
 The motor's RS-485 connector in the top box is a 4-terminal block labeled **R / B / Y / G** directly on the board (per the Century manual's photo). The manual's Jandy/Hayward/Pentair wiring diagrams route a real automation panel's own pin numbering to these 4 letters — but since we're building a device that *acts as* the panel (not connecting a real one), that panel-side pin-crossing table doesn't apply to us; we wire straight into R/B/Y/G in their fixed electrical role.

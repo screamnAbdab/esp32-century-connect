@@ -1,0 +1,53 @@
+# Dashboard card for the override package (../packages/century_connect_override.yaml).
+# Add via: dashboard -> Edit -> Add card -> Manual, then paste this.
+# Uses only built-in cards (no HACS).
+type: vertical-stack
+cards:
+  - type: entities
+    title: Pump override
+    entities:
+      - entity: binary_sensor.pump_override_active
+        name: Override active
+      - type: conditional
+        conditions:
+          - entity: binary_sensor.pump_override_active
+            state: "on"
+        row:
+          entity: sensor.pump_override_remaining
+          name: Time remaining
+      - entity: input_number.pump_override_rpm
+        name: RPM (0 = stop)
+      - entity: input_number.pump_override_minutes
+        name: Duration
+  - type: grid
+    columns: 2
+    square: false
+    cards:
+      - type: button
+        entity: script.start_pump_override
+        name: Start
+        icon: mdi:play
+        tap_action:
+          action: perform-action
+          perform_action: script.start_pump_override
+      - type: button
+        entity: script.cancel_pump_override
+        name: Cancel
+        icon: mdi:cancel
+        tap_action:
+          action: perform-action
+          perform_action: script.cancel_pump_override
+      - type: button
+        entity: script.pump_override_boost
+        name: Boost 3000 / 20 min
+        icon: mdi:rocket-launch
+        tap_action:
+          action: perform-action
+          perform_action: script.pump_override_boost
+      - type: button
+        entity: script.pump_override_stop
+        name: Stop 30 min
+        icon: mdi:pause-circle
+        tap_action:
+          action: perform-action
+          perform_action: script.pump_override_stop

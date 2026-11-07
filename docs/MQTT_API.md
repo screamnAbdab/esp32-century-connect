@@ -86,7 +86,7 @@ script:
   publish_pump_schedule:
     alias: Publish pump schedule
     sequence:
-      - service: mqtt.publish
+      - action: mqtt.publish
         data:
           topic: century-connect/pump/schedule/set
           payload: "{{ states('text.pump_schedule_draft') }}"
@@ -99,7 +99,9 @@ A temporary, timed pin to a specific RPM — for "run it hard for the next 20 mi
 | Topic | Direction | Payload | Retained | Notes |
 |---|---|---|---|---|
 | `century-connect/pump/override/set` | command | JSON `{rpm, duration_s}` | no | `duration_s <= 0` cancels an active override immediately. |
-| `century-connect/pump/override` | state | JSON `{active, rpm, remaining_s}` | no | `rpm`/`remaining_s` are only present when `active` is `true`. Published every ~3s while active. |
+| `century-connect/pump/override` | state | JSON `{active, rpm, remaining_s}` | no | `rpm`/`remaining_s` are only present when `active` is `true`. Published every ~3s, active or not. |
+
+`rpm: 0` with a positive `duration_s` holds the pump **stopped** for that long (sent to the motor as the dedicated Stop command), even if the schedule says run. The firmware clamps `rpm` to at most 3450 but does **not** enforce the motor's 600 RPM minimum (Evo range is 600-3450 per the install manual) — callers should avoid 1-599.
 
 When the timer runs out, control falls straight through to a normal schedule lookup *for whatever time it is at that moment* — not wherever the schedule happened to be when the override started. There's no separate "resume" step to account for.
 
@@ -117,17 +119,29 @@ Cancel an override early, resume the schedule now:
 mosquitto_pub -t century-connect/pump/override/set -m '{"rpm": 0, "duration_s": 0}'
 ```
 
-Home Assistant script — override with input helpers:
+Stop the pump for 30 minutes (e.g. to clean the basket), then resume the schedule:
+
+```sh
+mosquitto_pub -t century-connect/pump/override/set -m '{"rpm": 0, "duration_s": 1800}'
+```
+
+### Home Assistant
+
+A ready-to-install HA package lives at [`homeassistant/packages/century_connect_override.yaml`](../homeassistant/packages/century_connect_override.yaml), with a matching dashboard card at [`homeassistant/dashboard/pump_override_card.yaml`](../homeassistant/dashboard/pump_override_card.yaml). No firmware changes needed. It provides:
+
+- `input_number.pump_override_rpm` (0-3450, 0 = stop) and `input_number.pump_override_minutes` sliders
+- `script.pump_override` (fields `rpm`, `minutes`; clamps 1-599 up to 600), plus `script.start_pump_override` (uses the sliders), `script.cancel_pump_override`, and two one-tap presets (boost 3000 RPM / 20 min, stop / 30 min)
+- `binary_sensor.pump_override_active` and `sensor.pump_override_remaining`, marked unavailable when the device's LWT reports offline
+
+Minimal version, if you'd rather paste it into `configuration.yaml` directly:
 
 ```yaml
 input_number:
   pump_override_rpm:
     name: Override RPM
-    min: 600
+    min: 0          # 0 = hold stopped; avoid 1-599 (below motor minimum)
     max: 3450
     step: 50
-
-input_number:
   pump_override_minutes:
     name: Override duration (minutes)
     min: 1
@@ -138,7 +152,7 @@ script:
   start_pump_override:
     alias: Start pump override
     sequence:
-      - service: mqtt.publish
+      - action: mqtt.publish
         data:
           topic: century-connect/pump/override/set
           payload: >
@@ -148,7 +162,7 @@ script:
   cancel_pump_override:
     alias: Cancel pump override
     sequence:
-      - service: mqtt.publish
+      - action: mqtt.publish
         data:
           topic: century-connect/pump/override/set
           payload: '{"rpm": 0, "duration_s": 0}'
